@@ -1,0 +1,7 @@
+# rustup uses this pin for local Rust and Cargo from this crate directory.
+# cargo-build-sbf also uses Solana’s platform toolchain for the on-chain target.
+
+[toolchain]
+channel = "1.89.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
