@@ -39,7 +39,84 @@ pub struct MarketConfig {
     pub paused: bool,
     pub version: u64,
 }
-impl MarketConfig { pub const SPACE: usize = 8 + 96 + 24 + 8 + 1 + 8; }
+impl MarketConfig {
+    pub const SPACE: usize = 8 + 96 + 24 + 8 + 1 + 8;
+    const EXTENDED_SPACE: usize = Self::SPACE + 1 + 8;
+}
+
+// The admin explicitly opts the original market into these controls. Anchor
+// continues to serialize exactly the original prefix, including on recovery.
+// No extra account can be omitted by a client to avoid an admission stop.
+#[derive(AnchorSerialize, AnchorDeserialize, Debug, PartialEq)]
+struct MarketControls {
+    admissions_stopped: bool,
+    treasury_version: u64,
+}
+
+impl MarketControls {
+    fn read(data: &[u8], version: u64) -> Result<Option<Self>> {
+        if data.len() == MarketConfig::SPACE { return Ok(None); }
+        require!(data.len() == MarketConfig::EXTENDED_SPACE, SwapError::Accounts);
+        let controls = Self::try_from_slice(&data[MarketConfig::SPACE..])
+            .map_err(|_| error!(SwapError::Accounts))?;
+        require!(controls.treasury_version > 0 && controls.treasury_version <= version, SwapError::Accounts);
+        Ok(Some(controls))
+    }
+
+    fn store(&self, market: &AccountInfo) -> Result<()> {
+        let mut data = market.try_borrow_mut_data()?;
+        require!(data.len() == MarketConfig::EXTENDED_SPACE, SwapError::Accounts);
+        self.serialize(&mut &mut data[MarketConfig::SPACE..])?;
+        Ok(())
+    }
+
+    fn current(config: &Account<MarketConfig>) -> Result<Option<Self>> {
+        Self::read(&config.to_account_info().try_borrow_data()?, config.version)
+    }
+}
+
+pub(crate) fn check_new_business(config: &Account<MarketConfig>) -> Result<()> {
+    require!(!MarketControls::current(config)?.is_some_and(|c| c.admissions_stopped), MarketError::Maintenance);
+    Ok(())
+}
+
+// Sale quotes cannot be issued until the separate treasury revision exists.
+#[cfg(any(feature = "devnet-program", feature = "mainnet-program"))]
+pub(crate) fn treasury_version(config: &Account<MarketConfig>) -> Result<u64> {
+    Ok(MarketControls::current(config)?.ok_or(MarketError::Maintenance)?.treasury_version)
+}
+
+#[derive(Accounts)]
+pub struct ConfigureAdmissions<'info> {
+    #[account(mut, has_one = admin, seeds = [MARKET_SEED], bump,
+        realloc = MarketConfig::EXTENDED_SPACE, realloc::payer = admin, realloc::zero = true)]
+    pub config: Account<'info, MarketConfig>,
+    #[account(mut)]
+    pub admin: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+pub fn set_admissions(ctx: Context<ConfigureAdmissions>, expected_version: u64, stopped: bool) -> Result<()> {
+    top_level()?;
+    #[cfg(feature = "mainnet-program")]
+    if !stopped {
+        roles::check(&ctx.accounts.config, ctx.remaining_accounts)?;
+    }
+    if stopped || !cfg!(feature = "mainnet-program") {
+        require!(ctx.remaining_accounts.is_empty(), SwapError::Accounts);
+    }
+    let cfg = &mut ctx.accounts.config;
+    let account = cfg.to_account_info();
+    // Anchor zero-initializes the extension on its first allocation.
+    let first = account.try_borrow_data()?[MarketConfig::SPACE..].iter().all(|b| *b == 0);
+    let previous = if first { None } else { MarketControls::current(cfg)? };
+    advance_market_version(cfg, expected_version)?;
+    MarketControls {
+        admissions_stopped: stopped,
+        treasury_version: previous.map_or(cfg.version, |c| c.treasury_version),
+    }.store(&account)
+}
+
 
 // Store admin recovery separately so existing markets keep their account layout.
 #[account]
@@ -126,8 +203,22 @@ pub fn apply_market_settings(ctx: Context<ConfigureMarket>, presets: [u64; 3], m
     validate_policy(&presets, max_tip)?;
     require_keys_neq!(ctx.accounts.treasury.key(), Pubkey::default(), SwapError::Accounts);
     let cfg = &mut ctx.accounts.config;
-    require!(cfg.version == expected_version, TradeError::Changed);
-    cfg.version = cfg.version.checked_add(1).ok_or(SwapError::Overflow)?;
+    let controls = MarketControls::current(cfg)?;
+    advance_market_version(cfg, expected_version)?;
+    if let Some(mut controls) = controls {
+        // A -> B -> A must still require fresh consent. Every other settings
+        // change leaves the last payout revision intact.
+        if cfg.treasury != ctx.accounts.treasury.key() {
+            controls.treasury_version = cfg.version;
+            controls.store(&cfg.to_account_info())?;
+        }
+    }
+    #[cfg(feature = "mainnet-program")]
+    if cfg.to_account_info().data_len() == MarketConfig::EXTENDED_SPACE
+        && cfg.treasury != ctx.accounts.treasury.key() {
+        cfg.treasury = ctx.accounts.treasury.key();
+        roles::check(cfg, ctx.remaining_accounts)?;
+    }
     cfg.treasury = ctx.accounts.treasury.key();
     cfg.presets = presets;
     cfg.max_tip = max_tip;
@@ -149,6 +240,11 @@ pub fn register_recovery(ctx: Context<RegisterMarketRecovery>, expected_version:
     require_keys_neq!(recovery, ctx.accounts.admin.key(), MarketError::DistinctAuthority);
     advance_market_version(&mut ctx.accounts.config, expected_version)?;
     ctx.accounts.recovery_record.recovery = recovery;
+    #[cfg(feature = "mainnet-program")]
+    if ctx.accounts.config.to_account_info().data_len() == MarketConfig::EXTENDED_SPACE {
+        let [loader] = ctx.remaining_accounts else { return err!(SwapError::Accounts) };
+        roles::check_loader(&ctx.accounts.config, recovery, loader)?;
+    }
     Ok(())
 }
 
@@ -160,6 +256,11 @@ pub fn replace_recovery(ctx: Context<ReplaceMarketRecovery>, expected_version: u
     require_keys_neq!(recovery, ctx.accounts.recovery_record.recovery, MarketError::DistinctAuthority);
     advance_market_version(&mut ctx.accounts.config, expected_version)?;
     ctx.accounts.recovery_record.recovery = recovery;
+    #[cfg(feature = "mainnet-program")]
+    if ctx.accounts.config.to_account_info().data_len() == MarketConfig::EXTENDED_SPACE {
+        let [loader] = ctx.remaining_accounts else { return err!(SwapError::Accounts) };
+        roles::check_loader(&ctx.accounts.config, recovery, loader)?;
+    }
     Ok(())
 }
 
@@ -175,6 +276,11 @@ pub fn rotate_admin(ctx: Context<RotateMarketAdmin>, expected_version: u64) -> R
     let previous_admin = config.admin;
     advance_market_version(config, expected_version)?;
     config.admin = new_admin;
+    #[cfg(feature = "mainnet-program")]
+    if config.to_account_info().data_len() == MarketConfig::EXTENDED_SPACE {
+        let [loader] = ctx.remaining_accounts else { return err!(SwapError::Accounts) };
+        roles::check_loader(config, recovery, loader)?;
+    }
     emit!(MarketAdminChanged { previous_admin, new_admin, authority, version: config.version });
     Ok(())
 }
@@ -185,6 +291,7 @@ pub fn open_offer<'info>(ctx: Context<'_, '_, '_, 'info, OpenOffer<'info>>, nonc
     let now = Clock::get()?.unix_timestamp;
     let cfg = &ctx.accounts.config;
     require!(!cfg.paused, SwapError::Paused);
+    check_new_business(cfg)?;
     validate_trade(&terms, &ctx.accounts.maker.key(), now)?;
     validate_tip(terms.maker_tip, &cfg.presets, cfg.max_tip)?;
     require!(terms.config_version == cfg.version, TradeError::Changed);
@@ -197,6 +304,12 @@ pub fn open_offer<'info>(ctx: Context<'_, '_, '_, 'info, OpenOffer<'info>>, nonc
     let (give, receive) = ctx.remaining_accounts.split_at(terms.give.len() * 2);
     for (items, records, owner) in [(&terms.give, give, ctx.accounts.maker.key()), (&terms.receive, receive, terms.taker)] {
         for (spec, accounts) in items.iter().zip(records.chunks_exact(2)) {
+            if owner == terms.taker {
+                // The requested card stays with the taker until settlement,
+                // which must still verify a clean card after atomic cleanup.
+                super::verify_request(spec, &accounts[0], &accounts[1], &owner, cfg.collection)?;
+                continue;
+            }
             verify_asset(spec, &accounts[0], &accounts[1], &owner, &[cfg.collection])?;
         }
     }
@@ -450,11 +563,33 @@ pub enum MarketError {
     RotationAuthority,
     #[msg("Use a distinct wallet for the replacement or recovery authority")]
     DistinctAuthority,
+    #[msg("New offers and listings are temporarily paused")]
+    Maintenance,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn market_controls_accept_legacy_and_validate_exact_trailer() {
+        let mut bytes = vec![0u8; MarketConfig::SPACE];
+        assert_eq!(MarketControls::read(&bytes, 7).unwrap(), None);
+        bytes.push(1);
+        assert!(MarketControls::read(&bytes, 7).is_err());
+        bytes.extend_from_slice(&6u64.to_le_bytes());
+        assert_eq!(MarketControls::read(&bytes, 7).unwrap(),
+            Some(MarketControls { admissions_stopped: true, treasury_version: 6 }));
+        assert!(MarketControls::read(&bytes, 5).is_err());
+        bytes[MarketConfig::SPACE] = 2;
+        assert!(MarketControls::read(&bytes, 7).is_err());
+        bytes[MarketConfig::SPACE] = 0;
+        bytes[MarketConfig::SPACE + 1] = 0;
+        assert!(MarketControls::read(&bytes, 7).is_err());
+        bytes[MarketConfig::SPACE + 1] = 5;
+        bytes.push(0);
+        assert!(MarketControls::read(&bytes, 7).is_err());
+    }
+
     fn terms() -> TradeTerms { TradeTerms { taker: Pubkey::new_unique(), give: vec![AssetSpec { asset: Pubkey::new_unique(), kind: 0 }], receive: vec![AssetSpec { asset: Pubkey::new_unique(), kind: 0 }], give_lamports: 0, receive_lamports: 0, maker_tip: 0, expires_at: 101, config_version: 1 } }
     #[test] fn supports_five_for_one_but_not_six_for_one() {
         let mut t = terms();
