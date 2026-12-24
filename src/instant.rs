@@ -9,6 +9,9 @@ use solana_sha256_hasher::hashv;
 
 const POLICY_SEED: &[u8] = b"instant_policy";
 const LISTING_SEED: &[u8] = b"instant_listing";
+// Six calendar months at the longest UTC month boundary. Direct trades keep MAX_LIFETIME.
+// A catalog must outlive every listing relying on its proofs.
+const MAX_INSTANT_LIFETIME: i64 = 184 * 24 * 60 * 60;
 const MAX_POOL: usize = 20;
 const MAX_PICK: usize = MAX_CARDS_PER_SIDE;
 const MAX_APPROVAL_BATCH: usize = 5;
@@ -241,7 +244,7 @@ pub fn stage_catalog(ctx: Context<StageInstantCatalog>, expected_root: [u8; 32])
 }
 
 fn rotation_ready(paused: bool, staged_at: i64, now: i64) -> bool {
-    paused && staged_at > 0 && staged_at.checked_add(MAX_LIFETIME).is_some_and(|end| now >= end)
+    paused && staged_at > 0 && staged_at.checked_add(MAX_INSTANT_LIFETIME).is_some_and(|end| now >= end)
 }
 
 pub fn rotate_catalog(ctx: Context<ConfigureInstant>, expected_root: [u8; 32], new_root: [u8; 32]) -> Result<()> {
@@ -275,7 +278,7 @@ fn check_terms(terms: &InstantTerms, now: i64) -> Result<()> {
     require!((1..=120).contains(&terms.wanted_number)
         && terms.wanted_finish <= LAST_FINISH, InstantError::Catalog);
     require!(terms.expires_at > now
-        && terms.expires_at <= now.checked_add(MAX_LIFETIME).ok_or(SwapError::Overflow)?,
+        && terms.expires_at <= now.checked_add(MAX_INSTANT_LIFETIME).ok_or(SwapError::Overflow)?,
         InstantError::Expired);
     for (index, asset) in terms.pool.iter().enumerate() {
         require!(*asset != Pubkey::default() && !terms.pool[..index].contains(asset),
@@ -778,11 +781,28 @@ mod test {
     use super::*;
 
     #[test]
+    fn long_instant_terms_do_not_extend_direct_trades() {
+        let now = 100;
+        assert_eq!(MAX_LIFETIME, 7 * 86400);
+        assert_eq!(MAX_INSTANT_LIFETIME, 184 * 86400);
+        let mut terms = InstantTerms {
+            wanted_number: 1, wanted_finish: 0, picks: 1,
+            expires_at: now + MAX_INSTANT_LIFETIME, pool: vec![Pubkey::new_unique()],
+        };
+        check_terms(&terms, now).unwrap();
+        terms.expires_at += 1;
+        assert!(check_terms(&terms, now).is_err());
+        terms.expires_at = now;
+        assert!(check_terms(&terms, now).is_err());
+    }
+
+    #[test]
     fn root_rotation_waits_until_every_previous_listing_can_no_longer_fill() {
-        assert!(!rotation_ready(false, 100, 100 + MAX_LIFETIME));
-        assert!(!rotation_ready(true, 0, MAX_LIFETIME));
-        assert!(!rotation_ready(true, 100, 99 + MAX_LIFETIME));
-        assert!(rotation_ready(true, 100, 100 + MAX_LIFETIME));
+        assert!(!rotation_ready(true, 100, 100 + MAX_LIFETIME));
+        assert!(!rotation_ready(false, 100, 100 + MAX_INSTANT_LIFETIME));
+        assert!(!rotation_ready(true, 0, MAX_INSTANT_LIFETIME));
+        assert!(!rotation_ready(true, 100, 99 + MAX_INSTANT_LIFETIME));
+        assert!(rotation_ready(true, 100, 100 + MAX_INSTANT_LIFETIME));
     }
 
     #[test]
